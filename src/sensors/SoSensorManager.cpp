@@ -85,6 +85,10 @@
 #include <Inventor/sensors/SoSensorManager.h>
 
 #include <cassert>
+#include <algorithm>
+#include <deque>
+
+#include "SensorTiming.h"
 
 #ifdef HAVE_CONFIG_H
 #include <config.h>
@@ -147,7 +151,7 @@ public:
   // timerqueue - stores SoTimerSensors in sorted order.
 
   SbList <SoDelayQueueSensor *> immediatequeue;
-  SbList <SoDelayQueueSensor *> delayqueue;
+  std::deque<SoDelayQueueSensor *> delayqueue;
   SbList <SoTimerQueueSensor *> timerqueue;
   SbList <SoTimerSensor*> reschedulelist;
 
@@ -272,7 +276,7 @@ SoSensorManager::~SoSensorManager()
   delete PRIVATE(this)->timeoutsensor;
 
   // FIXME: remove entries. 19990225 mortene.
-  if(PRIVATE(this)->delayqueue.getLength() != 0) {}
+  if(!PRIVATE(this)->delayqueue.empty()) {}
   if(PRIVATE(this)->timerqueue.getLength() != 0) {}
 
   delete PRIVATE(this);
@@ -288,11 +292,13 @@ SoSensorManager::insertDelaySensor(SoDelayQueueSensor * newentry)
 {
   SoSensorManagerP::assertAlive(PRIVATE(this));
   assert(newentry);
+  COIN_TN_SENSOR_BATCH(totalTiming, "coin_delay_insert");
 
   // immediate sensors are stored in a separate list. We don't need to
   // sort them based on SoSensor::isBefore(), but just use a FIFO
   // strategy.
   if (newentry->getPriority() == 0) {
+    COIN_TN_SENSOR_BATCH(immediateTiming, "coin_immediate_insert");
     LOCK_IMMEDIATE_QUEUE(this);
     PRIVATE(this)->immediatequeue.append(newentry);
     UNLOCK_IMMEDIATE_QUEUE(this);
@@ -304,19 +310,37 @@ SoSensorManager::insertDelaySensor(SoDelayQueueSensor * newentry)
       PRIVATE(this)->timeoutsensor->schedule();
     }
 
+    COIN_TN_SENSOR_BATCH(queueTiming, "coin_delay_ordered_insert");
     LOCK_DELAY_QUEUE(this);
-    SbList <SoDelayQueueSensor *> & delayqueue = PRIVATE(this)->delayqueue;
+    std::deque<SoDelayQueueSensor *> & delayqueue = PRIVATE(this)->delayqueue;
+    const uint32_t newsensorpriority = newentry->getPriority();
 
-    // <= in test since the sensors should be processed FIFO for
-    // sensors with equal priority
-    uint32_t newsensorpriority = newentry->getPriority();
-    int pos = 0;
-    while((pos < delayqueue.getLength()) &&
-          (delayqueue[pos]->getPriority() <= newsensorpriority)) {
-      pos++;
+    // Most field sensors have the same default priority. Append in
+    // constant time when possible; otherwise find the upper bound in
+    // logarithmic time, preserving FIFO among equal-priority sensors.
+    if (delayqueue.empty() ||
+        delayqueue.back()->getPriority() <= newsensorpriority) {
+      delayqueue.push_back(newentry);
     }
-    delayqueue.insert(newentry, pos);
+    else {
+      std::deque<SoDelayQueueSensor *>::size_type first = 0;
+      std::deque<SoDelayQueueSensor *>::size_type last = delayqueue.size();
+      while (first < last) {
+        const std::deque<SoDelayQueueSensor *>::size_type middle =
+          first + (last - first) / 2;
+        if (delayqueue[middle]->getPriority() <= newsensorpriority) {
+          first = middle + 1;
+        }
+        else {
+          last = middle;
+        }
+      }
+      delayqueue.insert(delayqueue.begin() +
+                        static_cast<std::deque<SoDelayQueueSensor *>::difference_type>(first),
+                        newentry);
+    }
     UNLOCK_DELAY_QUEUE(this);
+    COIN_TN_SENSOR_END(queueTiming);
     this->notifyChanged();
   }
 
@@ -324,8 +348,7 @@ SoSensorManager::insertDelaySensor(SoDelayQueueSensor * newentry)
   SoDebugError::postInfo("SoSensorManager::insertDelaySensor",
                          "inserted delay sensor #%d -- %p -- "
                          "%sprocessing queue",
-                         PRIVATE(this)->delayqueue.getLength() +
-                         PRIVATE(this)->delaywaitqueue.getLength() - 1,
+                         static_cast<int>(PRIVATE(this)->delayqueue.size()) - 1,
                          newentry,
                          PRIVATE(this)->processingdelayqueue ? "" : "not ");
 #endif // debug
@@ -385,14 +408,24 @@ SoSensorManager::removeDelaySensor(SoDelayQueueSensor * entry)
 {
   SoSensorManagerP::assertAlive(PRIVATE(this));
 
+  COIN_TN_SENSOR_BATCH(totalTiming, "coin_delay_cancel");
+  COIN_TN_SENSOR_BATCH(queueTiming, "coin_delay_cancel_ordered");
   LOCK_DELAY_QUEUE(this);
   // Check "real" queue first..
-  int idx = PRIVATE(this)->delayqueue.find(entry);
-  if (idx != -1) PRIVATE(this)->delayqueue.remove(idx);
+  std::deque<SoDelayQueueSensor *> & delayqueue = PRIVATE(this)->delayqueue;
+  const std::deque<SoDelayQueueSensor *>::iterator found =
+    std::find(delayqueue.begin(), delayqueue.end(), entry);
+  int idx = -1;
+  if (found != delayqueue.end()) {
+    delayqueue.erase(found);
+    idx = 0;
+  }
   UNLOCK_DELAY_QUEUE(this);
+  COIN_TN_SENSOR_END(queueTiming);
 
   // ..then the immediate queue.
   if (idx == -1) {
+    COIN_TN_SENSOR_BATCH(immediateTiming, "coin_delay_cancel_immediate");
     LOCK_IMMEDIATE_QUEUE(this);
     idx = PRIVATE(this)->immediatequeue.find(entry);
     if (idx != -1) PRIVATE(this)->immediatequeue.remove(idx);
@@ -400,6 +433,7 @@ SoSensorManager::removeDelaySensor(SoDelayQueueSensor * entry)
   }
   // ..then the reinsert list
   if (idx == -1) {
+    COIN_TN_SENSOR_BATCH(reinsertTiming, "coin_delay_cancel_reinsert");
     if (PRIVATE(this)->reinsertdict.erase(entry)) {
       idx = 0; // make sure notifyChanged() is called.
     }
@@ -471,6 +505,7 @@ SoSensorManager::processTimerQueue(void)
     SbBool& myflag;
   };
 
+  COIN_TN_SENSOR_BATCH(timerPass, "coin_timer_pass");
   assert(PRIVATE(this)->reschedulelist.getLength() == 0);
   PRIVATE(this)->processingtimerqueue = TRUE;
   FlagReset fr(PRIVATE(this)->processingtimerqueue);
@@ -488,7 +523,9 @@ SoSensorManager::processTimerQueue(void)
     SoSensor * sensor = PRIVATE(this)->timerqueue[0];
     PRIVATE(this)->timerqueue.remove(0);
     UNLOCK_TIMER_QUEUE(this);
+    COIN_TN_SENSOR_BATCH(callbackTiming, "coin_timer_callback");
     sensor->trigger();
+    COIN_TN_SENSOR_END(callbackTiming);
     LOCK_TIMER_QUEUE(this);
   }
 
@@ -545,12 +582,14 @@ SoSensorManager::processDelayQueue(SbBool isidle)
 
   this->processImmediateQueue();
 
-  if (PRIVATE(this)->processingdelayqueue || PRIVATE(this)->delayqueue.getLength() == 0)
+  if (PRIVATE(this)->processingdelayqueue || PRIVATE(this)->delayqueue.empty())
     return;
+
+  COIN_TN_SENSOR_BATCH(passTiming, "coin_delay_pass");
 
 #if DEBUG_DELAY_SENSORHANDLING // debug
   SoDebugError::postInfo("SoSensorManager::processDelayQueue",
-                         "start: %d elements", PRIVATE(this)->delayqueue.getLength());
+                         "start: %d elements", static_cast<int>(PRIVATE(this)->delayqueue.size()));
 #endif // debug
 
   // Make sure that the PRIVATE(this)->processingdelayqueue
@@ -579,37 +618,48 @@ SoSensorManager::processDelayQueue(SbBool isidle)
   // triggers a delay sensor, which again triggers a redraw. During
   // the redraw, SoSceneManager::scheduleRedraw() might be called
   // again, etc...
+  COIN_TN_SENSOR_BATCH(clearTiming, "coin_delay_triggerdict_clear");
   PRIVATE(this)->triggerdict.clear();
+  COIN_TN_SENSOR_END(clearTiming);
 
   LOCK_DELAY_QUEUE(this);
+  COIN_TN_SENSOR_SCOPE_IF(largePass, "coin_delay_pass_large", PRIVATE(this)->delayqueue.size() >= 1000);
 
   // Sensors with higher priorities are triggered first.
-  while (PRIVATE(this)->delayqueue.getLength()) {
+  while (!PRIVATE(this)->delayqueue.empty()) {
 #if DEBUG_DELAY_SENSORHANDLING // debug
     SoDebugError::postInfo("SoSensorManager::processDelayQueue",
                            "treat element with pri %d",
                            PRIVATE(this)->delayqueue[0]->getPriority());
 #endif // debug
 
+    COIN_TN_SENSOR_BATCH(popTiming, "coin_delay_pop");
     SoDelayQueueSensor * sensor = PRIVATE(this)->delayqueue[0];
-    PRIVATE(this)->delayqueue.remove(0);
+    PRIVATE(this)->delayqueue.pop_front();
     UNLOCK_DELAY_QUEUE(this);
+    COIN_TN_SENSOR_END(popTiming);
 
     if (!isidle && sensor->isIdleOnly()) {
       // move sensor to another temporary list. It will be reinserted
       // at the end of this function. We do this to be able to always
       // remove the first list element. We avoid searching for the
       // first non-idle sensor.
+      COIN_TN_SENSOR_BATCH(idleTiming, "coin_delay_defer_idle");
       (void) PRIVATE(this)->reinsertdict.put(sensor, sensor);
     }
     else {
       // only trigger sensor once per processing loop
+      COIN_TN_SENSOR_BATCH(hashTiming, "coin_delay_triggerdict_put");
       if (PRIVATE(this)->triggerdict.put(sensor, sensor)) {
+        COIN_TN_SENSOR_END(hashTiming);
+        COIN_TN_SENSOR_BATCH(callbackTiming, "coin_delay_callback");
         sensor->trigger();
       }
       else {
         // Reuse the "reinsert" list to store the sensor. It will be
         // reinserted at the end of this function.
+        COIN_TN_SENSOR_END(hashTiming);
+        COIN_TN_SENSOR_BATCH(repeatTiming, "coin_delay_defer_repeat");
         (void) PRIVATE(this)->reinsertdict.put(sensor, sensor);
       }
     }
@@ -620,6 +670,7 @@ SoSensorManager::processDelayQueue(SbBool isidle)
   // reinsert sensors that couldn't be triggered, either because it
   // was an idle sensor, or because the sensor had already been
   // triggered
+  COIN_TN_SENSOR_BATCH(reinsertTiming, "coin_delay_reinsert_pass");
   for(
       SbHash<SoDelayQueueSensor *, SoDelayQueueSensor *>::const_iterator iter =
        PRIVATE(this)->reinsertdict.const_begin();
@@ -629,11 +680,12 @@ SoSensorManager::processDelayQueue(SbBool isidle)
     this->insertDelaySensor(iter->obj);
   }
   PRIVATE(this)->reinsertdict.clear();
+  COIN_TN_SENSOR_END(reinsertTiming);
   PRIVATE(this)->processingdelayqueue = FALSE;
 
   // If we still have pending sensors and the timeoutsensor
   // isn't currently scheduled, schedule it.
-  if (PRIVATE(this)->delayqueue.getLength() && !PRIVATE(this)->timeoutsensor->isScheduled()) {
+  if (!PRIVATE(this)->delayqueue.empty() && !PRIVATE(this)->timeoutsensor->isScheduled()) {
     PRIVATE(this)->timeoutsensor->setTimeFromNow(PRIVATE(this)->delaysensortimeout);
     PRIVATE(this)->timeoutsensor->schedule();
   }
@@ -686,17 +738,22 @@ SoSensorManager::processImmediateQueue(void)
   int triggercnt = 0;
 
   LOCK_IMMEDIATE_QUEUE(this);
+  COIN_TN_SENSOR_BATCH_IF(passTiming, "coin_immediate_pass", PRIVATE(this)->immediatequeue.getLength() != 0);
 
   while (PRIVATE(this)->immediatequeue.getLength()) {
 #if DEBUG_DELAY_SENSORHANDLING || 0 // debug
     SoDebugError::postInfo("SoSensorManager::processImmediateQueue",
                            "trigger element");
 #endif // debug
+    COIN_TN_SENSOR_BATCH(popTiming, "coin_immediate_pop");
     SoSensor * sensor = PRIVATE(this)->immediatequeue[0];
     PRIVATE(this)->immediatequeue.remove(0);
     UNLOCK_IMMEDIATE_QUEUE(this);
+    COIN_TN_SENSOR_END(popTiming);
 
+    COIN_TN_SENSOR_BATCH(callbackTiming, "coin_immediate_callback");
     sensor->trigger();
+    COIN_TN_SENSOR_END(callbackTiming);
 
     LOCK_IMMEDIATE_QUEUE(this);
     triggercnt++;
@@ -755,7 +812,7 @@ SoSensorManager::isDelaySensorPending(void)
 {
   SoSensorManagerP::assertAlive(PRIVATE(this));
 
-  return (PRIVATE(this)->delayqueue.getLength() ||
+  return (!PRIVATE(this)->delayqueue.empty() ||
           PRIVATE(this)->immediatequeue.getLength()) ? TRUE : FALSE;
 }
 
@@ -816,7 +873,7 @@ SoSensorManager::setDelaySensorTimeout(const SbTime & t)
   if (t == SbTime::zero() && PRIVATE(this)->timeoutsensor->isScheduled()) {
     PRIVATE(this)->timeoutsensor->unschedule();
   }
-  else if (PRIVATE(this)->delayqueue.getLength()) {
+  else if (!PRIVATE(this)->delayqueue.empty()) {
     PRIVATE(this)->timeoutsensor->setTimeFromNow(t);
     PRIVATE(this)->timeoutsensor->schedule();
   }
@@ -860,6 +917,7 @@ SoSensorManager::notifyChanged(void)
       !PRIVATE(this)->processingtimerqueue &&
       !PRIVATE(this)->processingdelayqueue &&
       !PRIVATE(this)->processingimmediatequeue) {
+    COIN_TN_SENSOR_BATCH(callbackTiming, "coin_queue_changed_callback");
     PRIVATE(this)->queueChangedCB(PRIVATE(this)->queueChangedCBData);
   }
 }

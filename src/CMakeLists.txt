@@ -52,6 +52,20 @@ foreach(_subdir ${SUBDIRS})
 endforeach()
 add_subdirectory(doc)
 
+# Diagnostic switch is private to SoSensorManager.cpp, including split builds.
+# Its default OFF configuration contains no timing instructions or counters.
+option(COIN_TONATIUHPP_SENSOR_TIMING "Enable opt-in sensor queue diagnostics" OFF)
+if(COIN_TONATIUHPP_SENSOR_TIMING)
+  if(COIN_BUILD_SINGLE_LIB)
+    set_property(SOURCE sensors/SoSensorManager.cpp APPEND PROPERTY
+      COMPILE_DEFINITIONS COIN_TONATIUHPP_SENSOR_TIMING)
+  else()
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/sensors/SoSensorManager.cpp"
+      TARGET_DIRECTORY sensors APPEND PROPERTY
+      COMPILE_DEFINITIONS COIN_TONATIUHPP_SENSOR_TIMING)
+  endif()
+endif()
+
 # Adding source groups for IDE's (Visual Studio, XCode, Qt Creator, etc.)
 source_group("Header Files\\Inventor"                            REGULAR_EXPRESSION ".*/include/Inventor/.*[.]h")
 source_group("Header Files\\Inventor\\actions"                   REGULAR_EXPRESSION ".*/include/Inventor/actions/.*[.]h")
